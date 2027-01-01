@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "main": "index.js",
   "dependencies": {
+    "@oxidrop/core": "*",
     "expo": "~54.0.0",
     "expo-dev-client": "~6.0.21",
     "expo-document-picker": "~14.0.8",
@@ -21,7 +22,9 @@
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
-    "web": "expo start --web"
+    "web": "expo start --web",
+    "build": "node --check metro.config.js && node --check src/utils/helpers.js",
+    "lint": "node --check metro.config.js && node --check src/utils/helpers.js"
   },
   "private": true,
   "devDependencies": {

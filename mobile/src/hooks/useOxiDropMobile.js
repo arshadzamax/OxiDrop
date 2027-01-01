@@ -3,38 +3,55 @@ import { Alert, AppState } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
-import { decodeBase64, encodeBase64, sanitizeFileName, formatBytes } from '../utils/helpers';
+import {
+  WS_EVENTS,
+  DC_MESSAGE_TYPES,
+  DEFAULT_ICE_SERVERS,
+  TRANSFER_CONFIG,
+  SignalingClient,
+  WebRTCSession,
+  generatePeerId,
+  parseDataChannelPayload,
+  createTransferMeter,
+  streamChunksWithBackpressure,
+  buildChatPacket,
+  buildFileOfferPacket,
+  buildFileAcceptPacket,
+  buildFileRejectPacket,
+  buildFileCompletePacket,
+  decodeBase64,
+  encodeBase64,
+  sanitizeFileName,
+  formatBytes,
+} from '@oxidrop/core';
 
 let RTCPeerConnection = null;
 let RTCIceCandidate = null;
 let RTCSessionDescription = null;
-let mediaDevices = null;
 
 try {
   const webrtc = require('react-native-webrtc');
   RTCPeerConnection = webrtc.RTCPeerConnection;
   RTCIceCandidate = webrtc.RTCIceCandidate;
   RTCSessionDescription = webrtc.RTCSessionDescription;
-  mediaDevices = webrtc.mediaDevices;
 } catch (e) {
   console.warn('WebRTC not available', e);
 }
 
-const SERVER_ADDRESS = 'oxidrop-signaling-server.onrender.com';
-const HEARTBEAT_INTERVAL = 25000;
-const RECONNECT_DELAY = 3000;
-const CONNECTION_TIMEOUT = 25000;
-const CHUNK_SIZE = 48 * 1024; // 48KB (exact multiple of 3 for clean Base64 encoding)
-const BACKPRESSURE_HIGH = 4 * 1024 * 1024;
-const BACKPRESSURE_LOW = 1 * 1024 * 1024;
-const STATS_INTERVAL = 1000;
+const SERVER_ADDRESS =
+  process.env.EXPO_PUBLIC_SIGNALING_HOST || 'oxidrop-signaling-server.onrender.com';
 
-const isSecure = !SERVER_ADDRESS.startsWith('192.168.') && !SERVER_ADDRESS.startsWith('10.') && !SERVER_ADDRESS.includes('localhost') && !SERVER_ADDRESS.includes('127.0.0.1');
+const isSecure =
+  !SERVER_ADDRESS.startsWith('192.168.') &&
+  !SERVER_ADDRESS.startsWith('10.') &&
+  !SERVER_ADDRESS.includes('localhost') &&
+  !SERVER_ADDRESS.includes('127.0.0.1');
+
 const API_HOST = isSecure ? `https://${SERVER_ADDRESS}` : `http://${SERVER_ADDRESS}`;
 const WS_HOST = isSecure ? `wss://${SERVER_ADDRESS}` : `ws://${SERVER_ADDRESS}`;
 
 export const useOxiDropMobile = () => {
-  const [userId] = useState(() => 'mobile-' + Math.random().toString(36).substr(2, 6));
+  const [userId] = useState(() => generatePeerId('mobile'));
   const [socketConnected, setSocketConnected] = useState(false);
   const [devLogs, setDevLogs] = useState([]);
   const [roomCode, setRoomCode] = useState(null);
@@ -72,20 +89,15 @@ export const useOxiDropMobile = () => {
     bytesReceived: 0,
   });
 
-  // Native Refs
-  const socketRef = useRef(null);
-  const peerConnRef = useRef(null);
+  // Shared protocol engine & native refs
+  const signalingRef = useRef(null);
+  const webrtcRef = useRef(null);
   const dataChannelRef = useRef(null);
-  const connectionTimeoutRef = useRef(null);
   const isHostRef = useRef(false);
   const peerIdRef = useRef(null);
-  const iceConfigurationRef = useRef({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-  const remoteIceCandidatesQueueRef = useRef([]);
-  const heartbeatIntervalRef = useRef(null);
-  const reconnectTimeoutRef = useRef(null);
-  const statsIntervalRef = useRef(null);
+  const iceConfigurationRef = useRef({ iceServers: [DEFAULT_ICE_SERVERS[0]] });
   const appStateRef = useRef(AppState.currentState);
-  const intentionalCloseRef = useRef(false);
+  const handleDataChannelMessageRef = useRef(null);
 
   // Transfer engine refs
   const selectedFilesRef = useRef([]);
@@ -99,146 +111,43 @@ export const useOxiDropMobile = () => {
   const receiverBatchTotalBytesRef = useRef(0);
   const receiverBatchReceivedBytesRef = useRef(0);
   const receiverBytesRef = useRef(0);
-  const receiverSpeedBytesRef = useRef(0);
-  const receiverSpeedTimeRef = useRef(Date.now());
   const receiverWriteQueueRef = useRef(Promise.resolve());
   const downloadedFileUriRef = useRef(null);
 
-  // Ref synchronizations
   useEffect(() => { isHostRef.current = isHost; }, [isHost]);
   useEffect(() => { peerIdRef.current = peerId; }, [peerId]);
   useEffect(() => { selectedFilesRef.current = selectedFiles; }, [selectedFiles]);
   useEffect(() => { receiverFileMetaRef.current = receiverFileMeta; }, [receiverFileMeta]);
 
   const addDevLog = useCallback((msg, type = 'info') => {
-    setDevLogs(prev => [...prev, { time: new Date().toLocaleTimeString(), msg, type }]);
+    setDevLogs((prev) => [...prev, { time: new Date().toLocaleTimeString(), msg, type }]);
   }, []);
 
-  const stopHeartbeat = useCallback(() => {
-    if (heartbeatIntervalRef.current) {
-      clearInterval(heartbeatIntervalRef.current);
-      heartbeatIntervalRef.current = null;
-    }
-  }, []);
-
-  const startHeartbeat = useCallback(() => {
-    stopHeartbeat();
-    heartbeatIntervalRef.current = setInterval(() => {
-      if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-        socketRef.current.send(JSON.stringify({ type: 'ping' }));
-      }
-    }, HEARTBEAT_INTERVAL);
-  }, [stopHeartbeat]);
-
-  const stopStatsMonitoring = useCallback(() => {
-    if (statsIntervalRef.current) {
-      clearInterval(statsIntervalRef.current);
-      statsIntervalRef.current = null;
-    }
-  }, []);
-
-  const startStatsMonitoring = useCallback((pc) => {
-    stopStatsMonitoring();
-    statsIntervalRef.current = setInterval(async () => {
-      if (!pc || pc.connectionState === 'closed') {
-        stopStatsMonitoring();
-        return;
-      }
-      try {
-        const stats = await pc.getStats();
-        let rtt = null;
-        let localCandidateType = null;
-        let remoteCandidateType = null;
-        let bytesSent = 0;
-        let bytesReceived = 0;
-
-        stats.forEach(report => {
-          if (report.type === 'candidate-pair' && report.state === 'succeeded') {
-            rtt = report.currentRoundTripTime != null ? Math.round(report.currentRoundTripTime * 1000) : null;
-            stats.forEach(r => {
-              if (r.id === report.localCandidateId) localCandidateType = r.candidateType;
-              if (r.id === report.remoteCandidateId) remoteCandidateType = r.candidateType;
-            });
-          }
-          if (report.type === 'transport') {
-            bytesSent = report.bytesSent || 0;
-            bytesReceived = report.bytesReceived || 0;
-          }
-        });
-
-        let candidateType = localCandidateType;
-        if (candidateType === 'host') candidateType = 'Local (Host)';
-        else if (candidateType === 'srflx') candidateType = 'P2P (STUN)';
-        else if (candidateType === 'relay') candidateType = 'Relay (TURN)';
-        else if (candidateType === 'prflx') candidateType = 'Peer Reflexive';
-
-        setWebrtcStats({
-          connectionState: pc.connectionState,
-          iceState: pc.iceConnectionState,
-          rtt,
-          candidateType,
-          localCandidateType,
-          remoteCandidateType,
-          bytesSent,
-          bytesReceived,
-        });
-      } catch (err) {}
-    }, STATS_INTERVAL);
-  }, [stopStatsMonitoring]);
-
-  const processQueuedIceCandidates = async () => {
-    const pc = peerConnRef.current;
-    if (!pc) return;
-    const queue = remoteIceCandidatesQueueRef.current;
-    remoteIceCandidatesQueueRef.current = [];
-    for (const candidate of queue) {
-      try {
-        await pc.addIceCandidate(new RTCIceCandidate(candidate));
-      } catch (err) {
-        console.warn('Queued ICE candidate error:', err);
-      }
-    }
-    if (queue.length > 0) {
-      addDevLog(`Processed ${queue.length} queued ICE candidates`);
-    }
-  };
-
-  const handleReceiveIceCandidate = async (candidate) => {
-    try {
-      const pc = peerConnRef.current;
-      if (!pc) return;
-      if (pc.remoteDescription) {
-        await pc.addIceCandidate(new RTCIceCandidate(candidate));
-      } else {
-        remoteIceCandidatesQueueRef.current.push(candidate);
-        addDevLog('ICE candidate queued (waiting for remote description)');
-      }
-    } catch (err) {
-      console.warn('ICE candidate error:', err);
-    }
-  };
-
-  const sendSignalingMessage = (msg) => {
-    if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-      socketRef.current.send(JSON.stringify(msg));
-    }
-  };
+  const receiverMeterRef = useRef(null);
+  if (!receiverMeterRef.current) {
+    receiverMeterRef.current = createTransferMeter({
+      nowFn: () => Date.now(),
+      progressIntervalMs: 500,
+      speedIntervalMs: 500,
+      onSpeed: (bytesPerSec) => setReceiverTransferSpeed(bytesPerSec),
+      onProgress: (progressPercent) => {
+        setReceiverProgress(progressPercent);
+        if (receiverBatchTotalBytesRef.current > 0) {
+          const batchPercent = Math.min(
+            100,
+            Math.round((receiverBatchReceivedBytesRef.current / receiverBatchTotalBytesRef.current) * 100)
+          );
+          setReceiverBatchProgress(batchPercent);
+        }
+      },
+    });
+  }
 
   const cleanupWebRTC = useCallback(() => {
-    if (connectionTimeoutRef.current) {
-      clearTimeout(connectionTimeoutRef.current);
-      connectionTimeoutRef.current = null;
+    if (webrtcRef.current) {
+      webrtcRef.current.cleanup();
     }
-    if (dataChannelRef.current) {
-      dataChannelRef.current.close();
-      dataChannelRef.current = null;
-    }
-    if (peerConnRef.current) {
-      peerConnRef.current.close();
-      peerConnRef.current = null;
-    }
-    stopStatsMonitoring();
-    remoteIceCandidatesQueueRef.current = [];
+    dataChannelRef.current = null;
     setPeerConnected(false);
     setPeerId(null);
     setWebrtcStats({
@@ -252,9 +161,9 @@ export const useOxiDropMobile = () => {
       bytesReceived: 0,
     });
     addDevLog('WebRTC connection closed');
-  }, [stopStatsMonitoring, addDevLog]);
+  }, [addDevLog]);
 
-  // ── Multi-File Sender Streamer ──
+  // ── Multi-File Sender Streamer via @oxidrop/core ──
   const streamCurrentQueueFile = async (dc) => {
     const queue = uploadQueueRef.current;
     const currentIndex = currentUploadIndexRef.current;
@@ -281,84 +190,74 @@ export const useOxiDropMobile = () => {
       const actualSize = fileBytes.length;
       addDevLog(`Loaded ${file.name} (${formatBytes(actualSize)})`);
 
-      let offset = 0;
-      let fileSentBytes = 0;
-      let speedBytes = sentUploadBytesRef.current;
-      let speedTime = Date.now();
+      const senderMeter = createTransferMeter({
+        nowFn: () => Date.now(),
+        progressIntervalMs: 500,
+        speedIntervalMs: 500,
+        onSpeed: (bytesPerSec) => setSenderTransferSpeed(bytesPerSec),
+        onProgress: (progressPercent, currentOffset) => {
+          setSenderProgress(progressPercent);
+          const overallSent = sentUploadBytesRef.current + currentOffset;
+          const overallPercent = Math.min(100, Math.round((overallSent / Math.max(1, totalBytes)) * 100));
+          setSenderBatchProgress(overallPercent);
+        },
+      });
 
-      dc.bufferedAmountLowThreshold = BACKPRESSURE_LOW;
+      await streamChunksWithBackpressure({
+        dataChannel: dc,
+        totalSize: actualSize,
+        chunkSize: TRANSFER_CONFIG.MOBILE.CHUNK_SIZE,
+        readBatchSize: actualSize || 1,
+        highWaterMark: TRANSFER_CONFIG.MOBILE.HIGH_WATER_MARK,
+        lowWaterMark: TRANSFER_CONFIG.MOBILE.LOW_WATER_MARK,
+        readSlice: (start, end) => fileBytes.subarray(start, end),
+        onChunkSent: (sentBytes, currentOffset) => {
+          senderMeter.record(sentBytes, currentOffset, actualSize);
+        },
+        onComplete: () => {
+          sentUploadBytesRef.current += actualSize;
+          const isLastFile = currentIndex === totalFiles - 1;
 
-      const stream = async () => {
-        while (offset < actualSize) {
-          if (dc.bufferedAmount > BACKPRESSURE_HIGH) {
-            return; // Wait for onbufferedamountlow
+          dc.send(
+            buildFileCompletePacket({
+              fileIndex: currentIndex,
+              totalFiles,
+              name: file.name,
+              isLast: isLastFile,
+            })
+          );
+
+          if (!isLastFile) {
+            currentUploadIndexRef.current += 1;
+            const nextFile = queue[currentUploadIndexRef.current];
+            addDevLog(
+              `Sending file offer (${currentUploadIndexRef.current + 1}/${totalFiles}): ${nextFile.name}`
+            );
+
+            dc.send(
+              buildFileOfferPacket({
+                name: nextFile.name,
+                size: nextFile.size,
+                fileIndex: currentUploadIndexRef.current,
+                totalFiles,
+                batchTotalSize: totalBytes,
+              })
+            );
+          } else {
+            setIsUploading(false);
+            setSenderProgress(100);
+            setSenderBatchProgress(100);
+            setSenderCurrentFile(null);
+            addDevLog(`All ${totalFiles} file(s) transferred successfully!`, 'success');
+            Alert.alert('Transfer Complete', `Successfully sent ${totalFiles} file(s).`);
           }
-
-          const chunkEnd = Math.min(offset + CHUNK_SIZE, actualSize);
-          const chunk = fileBytes.subarray(offset, chunkEnd);
-
-          dc.send(chunk);
-
-          offset = chunkEnd;
-          fileSentBytes = chunkEnd;
-
-          const now = Date.now();
-          if (now - speedTime >= 500) {
-            const timeDiffSec = (now - speedTime) / 1000;
-            const overallSent = sentUploadBytesRef.current + fileSentBytes;
-            const bytesDiff = overallSent - speedBytes;
-            setSenderTransferSpeed(bytesDiff / timeDiffSec);
-            speedBytes = overallSent;
-            speedTime = now;
-
-            const progressPercent = Math.min(100, Math.round((fileSentBytes / actualSize) * 100));
-            setSenderProgress(progressPercent);
-
-            const overallPercent = Math.min(100, Math.round((overallSent / totalBytes) * 100));
-            setSenderBatchProgress(overallPercent);
-          }
-        }
-
-        // Current file chunks pushed
-        dc.onbufferedamountlow = null;
-        sentUploadBytesRef.current += actualSize;
-
-        const isLastFile = (currentIndex === totalFiles - 1);
-        dc.send(JSON.stringify({
-          type: 'file_complete',
-          fileIndex: currentIndex,
-          totalFiles,
-          name: file.name,
-          isLast: isLastFile
-        }));
-
-        if (!isLastFile) {
-          // Advance to next file in queue and send offer
-          currentUploadIndexRef.current += 1;
-          const nextFile = queue[currentUploadIndexRef.current];
-          addDevLog(`Sending file offer (${currentUploadIndexRef.current + 1}/${totalFiles}): ${nextFile.name}`);
-          
-          dc.send(JSON.stringify({
-            type: 'file_offer',
-            name: nextFile.name,
-            size: nextFile.size,
-            fileIndex: currentUploadIndexRef.current,
-            totalFiles,
-            batchTotalSize: totalBytes
-          }));
-        } else {
-          // All files in batch sent
+        },
+        onError: (err) => {
+          addDevLog(`File streaming error: ${err.message}`, 'error');
           setIsUploading(false);
-          setSenderProgress(100);
-          setSenderBatchProgress(100);
-          setSenderCurrentFile(null);
-          addDevLog(`All ${totalFiles} file(s) transferred successfully!`, 'success');
-          Alert.alert('Transfer Complete', `Successfully sent ${totalFiles} file(s).`);
-        }
-      };
-
-      dc.onbufferedamountlow = () => stream();
-      await stream();
+          Alert.alert('Upload Error', 'Failed to stream file: ' + err.message);
+        },
+      });
     } catch (err) {
       addDevLog(`File streaming error: ${err.message}`, 'error');
       setIsUploading(false);
@@ -368,130 +267,11 @@ export const useOxiDropMobile = () => {
 
   // ── DataChannel Message Dispatcher ──
   const handleDataChannelMessage = async (event) => {
-    const { data } = event;
-    if (typeof data === 'string') {
-      try {
-        const payload = JSON.parse(data);
-        if (payload.type === 'chat') {
-          setChatMessages(prev => [
-            ...prev,
-            {
-              id: Math.random().toString(),
-              sender: 'peer',
-              text: payload.text,
-              time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            },
-          ]);
-          return;
-        }
+    const parsed = parseDataChannelPayload(event.data);
 
-        if (payload.type === 'file_offer') {
-          const { name, size, fileIndex = 0, totalFiles = 1, batchTotalSize = size, batchFiles } = payload;
-          
-          // Auto-accept subsequent files in a batch if user already accepted the batch
-          if (isBatchAcceptActiveRef.current && totalFiles > 1) {
-            const cleanName = sanitizeFileName(name);
-            const targetUri = FileSystem.documentDirectory + cleanName;
-            downloadedFileUriRef.current = targetUri;
-
-            setReceiverFileMeta({
-              fileName: name,
-              sizeBytes: size,
-              fileIndex,
-              totalFiles,
-            });
-            setReceiverProgress(0);
-            setIsDownloading(true);
-            receiverBytesRef.current = 0;
-            receiverSpeedBytesRef.current = 0;
-            receiverSpeedTimeRef.current = Date.now();
-            receiverWriteQueueRef.current = Promise.resolve();
-
-            FileSystem.writeAsStringAsync(targetUri, '', { encoding: 'utf8' }).then(() => {
-              dataChannelRef.current?.send(JSON.stringify({ type: 'file_accept' }));
-              addDevLog(`Receiving file (${fileIndex + 1}/${totalFiles}): ${name}`);
-            }).catch(err => {
-              Alert.alert('Error', 'Could not initialize download file: ' + err.message);
-              setIsDownloading(false);
-            });
-            return;
-          }
-
-          // Initial file offer prompt
-          addDevLog(`File offer: ${totalFiles > 1 ? `${totalFiles} files (${formatBytes(batchTotalSize)})` : `${name} (${formatBytes(size)})`}`);
-          setIncomingFileOffer({
-            name,
-            size,
-            fileIndex,
-            totalFiles,
-            batchTotalSize,
-            batchFiles,
-          });
-          return;
-        }
-
-        if (payload.type === 'file_accept') {
-          addDevLog(`Peer accepted file offer, starting stream for file ${currentUploadIndexRef.current + 1}...`);
-          setIsUploading(true);
-          setSenderProgress(0);
-          setSenderTransferSpeed(0);
-          streamCurrentQueueFile(dataChannelRef.current);
-          return;
-        }
-
-        if (payload.type === 'file_reject') {
-          addDevLog('Peer rejected file offer');
-          setIsUploading(false);
-          setSenderCurrentFile(null);
-          Alert.alert('File Rejected', 'The peer rejected the file transfer.');
-          return;
-        }
-
-        if (payload.type === 'file_complete') {
-          await receiverWriteQueueRef.current;
-          
-          const completedFileName = receiverFileMetaRef.current?.fileName || payload.name || 'download_file';
-          const completedFileSize = receiverFileMetaRef.current?.sizeBytes || receiverBytesRef.current;
-          const completedFileUri = downloadedFileUriRef.current;
-
-          // Record in received files history
-          const newReceivedFile = {
-            id: Math.random().toString(36).substring(2, 9) + Date.now().toString(36),
-            name: completedFileName,
-            size: completedFileSize,
-            uri: completedFileUri,
-            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          };
-          setReceivedFiles(prev => [newReceivedFile, ...prev]);
-
-          const totalFiles = payload.totalFiles || 1;
-          const fileIndex = payload.fileIndex !== undefined ? payload.fileIndex : 0;
-          const isLastFile = payload.isLast || (fileIndex === totalFiles - 1);
-
-          if (isLastFile) {
-            isBatchAcceptActiveRef.current = false;
-            setIsDownloading(false);
-            setReceiverProgress(100);
-            setReceiverBatchProgress(100);
-            addDevLog(`All ${totalFiles} file(s) received successfully!`, 'success');
-            Alert.alert('Download Complete', `Saved ${totalFiles} file(s) to device.`);
-          } else {
-            setReceiverProgress(100);
-            addDevLog(`Received file (${fileIndex + 1}/${totalFiles}): ${completedFileName}`);
-          }
-          return;
-        }
-      } catch (e) {
-        addDevLog('Unknown string message from data channel');
-      }
-    } else {
-      // Binary ArrayBuffer Chunk
-      let bytes = null;
-      if (data instanceof ArrayBuffer) {
-        bytes = new Uint8Array(data);
-      }
-
-      if (bytes && downloadedFileUriRef.current && receiverFileMetaRef.current) {
+    if (parsed.kind === 'binary') {
+      const bytes = parsed.bytes;
+      if (downloadedFileUriRef.current && receiverFileMetaRef.current) {
         const chunkBase64 = encodeBase64(bytes);
 
         receiverWriteQueueRef.current = receiverWriteQueueRef.current.then(async () => {
@@ -503,277 +283,256 @@ export const useOxiDropMobile = () => {
 
         receiverBytesRef.current += bytes.length;
         receiverBatchReceivedBytesRef.current += bytes.length;
-
-        const now = Date.now();
-        if (now - receiverSpeedTimeRef.current >= 500) {
-          const timeDiffSec = (now - receiverSpeedTimeRef.current) / 1000;
-          const bytesDiff = receiverBytesRef.current - receiverSpeedBytesRef.current;
-          setReceiverTransferSpeed(bytesDiff / timeDiffSec);
-          receiverSpeedBytesRef.current = receiverBytesRef.current;
-          receiverSpeedTimeRef.current = now;
-
-          const currentFileSize = receiverFileMetaRef.current.sizeBytes || 1;
-          const progressPercent = Math.min(100, Math.round((receiverBytesRef.current / currentFileSize) * 100));
-          setReceiverProgress(progressPercent);
-
-          if (receiverBatchTotalBytesRef.current > 0) {
-            const batchPercent = Math.min(100, Math.round((receiverBatchReceivedBytesRef.current / receiverBatchTotalBytesRef.current) * 100));
-            setReceiverBatchProgress(batchPercent);
-          }
-        }
+        receiverMeterRef.current.record(
+          bytes.length,
+          receiverBytesRef.current,
+          receiverFileMetaRef.current.sizeBytes || 1
+        );
       }
-    }
-  };
-
-  const setupDataChannel = (dc) => {
-    dc.onopen = () => {
-      addDevLog('DataChannel open');
-    };
-    dc.onclose = () => {
-      addDevLog('DataChannel closed');
-    };
-    dc.onmessage = handleDataChannelMessage;
-  };
-
-  const initiateWebRTC = async () => {
-    addDevLog('Initiating WebRTC...');
-    if (!RTCPeerConnection) {
-      addDevLog('WebRTC not supported on this device', 'error');
       return;
     }
 
-    try {
-      const pc = new RTCPeerConnection(iceConfigurationRef.current);
-      peerConnRef.current = pc;
+    if (parsed.kind !== 'message') {
+      addDevLog('Unknown string message from data channel');
+      return;
+    }
 
-      pc.oniceconnectionstatechange = () => {
-        addDevLog(`ICE State: ${pc.iceConnectionState}`);
-        if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
-          if (connectionTimeoutRef.current) {
-            clearTimeout(connectionTimeoutRef.current);
-            connectionTimeoutRef.current = null;
-          }
-          setPeerConnected(true);
-          startStatsMonitoring(pc);
-        } else if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
-          setPeerConnected(false);
-          stopStatsMonitoring();
-        }
-      };
+    const payload = parsed.payload;
 
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          sendSignalingMessage({
-            type: 'send_ice_candidate',
-            data: { toUserId: peerIdRef.current, candidate: event.candidate },
-          });
-        }
-      };
+    if (parsed.type === DC_MESSAGE_TYPES.CHAT) {
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: Math.random().toString(),
+          sender: 'peer',
+          text: payload.text,
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        },
+      ]);
+      return;
+    }
 
-      if (isHostRef.current) {
-        const dc = pc.createDataChannel('file-transfer', { ordered: true });
-        dataChannelRef.current = dc;
-        setupDataChannel(dc);
+    if (parsed.type === DC_MESSAGE_TYPES.FILE_OFFER) {
+      const { name, size, fileIndex = 0, totalFiles = 1, batchTotalSize = size, batchFiles } = payload;
 
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        sendSignalingMessage({
-          type: 'send_offer',
-          data: { toUserId: peerIdRef.current, offer: offer.sdp },
+      if (isBatchAcceptActiveRef.current && totalFiles > 1) {
+        const cleanName = sanitizeFileName(name);
+        const targetUri = FileSystem.documentDirectory + cleanName;
+        downloadedFileUriRef.current = targetUri;
+
+        setReceiverFileMeta({
+          fileName: name,
+          sizeBytes: size,
+          fileIndex,
+          totalFiles,
         });
-      } else {
-        pc.ondatachannel = (event) => {
-          dataChannelRef.current = event.channel;
-          setupDataChannel(event.channel);
-        };
+        setReceiverProgress(0);
+        setIsDownloading(true);
+        receiverBytesRef.current = 0;
+        receiverMeterRef.current.reset();
+        receiverWriteQueueRef.current = Promise.resolve();
+
+        FileSystem.writeAsStringAsync(targetUri, '', { encoding: 'utf8' })
+          .then(() => {
+            dataChannelRef.current?.send(buildFileAcceptPacket());
+            addDevLog(`Receiving file (${fileIndex + 1}/${totalFiles}): ${name}`);
+          })
+          .catch((err) => {
+            Alert.alert('Error', 'Could not initialize download file: ' + err.message);
+            setIsDownloading(false);
+          });
+        return;
       }
 
-      connectionTimeoutRef.current = setTimeout(() => {
-        if (
-          peerConnRef.current &&
-          peerConnRef.current.iceConnectionState !== 'connected' &&
-          peerConnRef.current.iceConnectionState !== 'completed'
-        ) {
-          addDevLog('WebRTC connection timed out', 'error');
-          cleanupWebRTC();
-        }
-      }, CONNECTION_TIMEOUT);
-    } catch (err) {
-      addDevLog(`WebRTC setup error: ${err.message}`, 'error');
-    }
-  };
-
-  const handleReceiveOffer = async (offerSdp, fromUserId) => {
-    addDevLog('Received offer, creating answer...');
-    if (!peerConnRef.current) {
-      await initiateWebRTC();
-    }
-    const pc = peerConnRef.current;
-    if (!pc) return;
-
-    try {
-      await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: offerSdp }));
-      await processQueuedIceCandidates();
-
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-
-      sendSignalingMessage({
-        type: 'send_answer',
-        data: { toUserId: fromUserId, answer: answer.sdp },
+      addDevLog(
+        `File offer: ${totalFiles > 1 ? `${totalFiles} files (${formatBytes(batchTotalSize)})` : `${name} (${formatBytes(size)})`}`
+      );
+      setIncomingFileOffer({
+        name,
+        size,
+        fileIndex,
+        totalFiles,
+        batchTotalSize,
+        batchFiles,
       });
-    } catch (err) {
-      addDevLog(`Offer handling error: ${err.message}`, 'error');
-    }
-  };
-
-  const handleReceiveAnswer = async (answerSdp) => {
-    addDevLog('Received answer, setting remote description...');
-    const pc = peerConnRef.current;
-    if (!pc) return;
-    try {
-      await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: answerSdp }));
-      await processQueuedIceCandidates();
-    } catch (err) {
-      addDevLog(`Answer handling error: ${err.message}`, 'error');
-    }
-  };
-
-  const connectWebSocket = useCallback(() => {
-    if (
-      socketRef.current &&
-      (socketRef.current.readyState === WebSocket.CONNECTING || socketRef.current.readyState === WebSocket.OPEN)
-    ) {
       return;
     }
-    addDevLog(`Connecting to WebSocket: ${WS_HOST}`);
-    const ws = new WebSocket(WS_HOST);
-    socketRef.current = ws;
 
-    ws.onopen = () => {
-      setSocketConnected(true);
-      addDevLog('WebSocket connected');
-      startHeartbeat();
-      ws.send(JSON.stringify({ type: 'register_user', data: { userId } }));
-      
-      // Fetch dynamic STUN/TURN servers
-      fetch(`${API_HOST}/api/webrtc/ice-servers`)
-        .then(res => (res.ok ? res.json() : null))
-        .then(config => {
-          if (config?.iceServers) {
-            iceConfigurationRef.current = { iceServers: config.iceServers };
-            addDevLog('Fetched dynamic ICE servers');
-          }
-        })
-        .catch(() => addDevLog('Using fallback STUN servers', 'warn'));
-    };
+    if (parsed.type === DC_MESSAGE_TYPES.FILE_ACCEPT) {
+      addDevLog(`Peer accepted file offer, starting stream for file ${currentUploadIndexRef.current + 1}...`);
+      setIsUploading(true);
+      setSenderProgress(0);
+      setSenderTransferSpeed(0);
+      streamCurrentQueueFile(dataChannelRef.current);
+      return;
+    }
 
-    ws.onmessage = (e) => {
-      try {
-        const msg = JSON.parse(e.data);
-        switch (msg.type) {
-          case 'registered':
-            addDevLog('Registered on server');
-            break;
-          case 'room_created':
-            setRoomCode(msg.data.roomCode);
-            setIsHost(true);
-            addDevLog(`Room created: ${msg.data.roomCode}`);
-            break;
-          case 'peer_joined':
-            setPeerId(msg.data.peerId);
-            peerIdRef.current = msg.data.peerId;
-            addDevLog(`Peer joined room: ${msg.data.peerId}`);
-            if (isHostRef.current) {
-              initiateWebRTC();
-            }
-            break;
-          case 'peer_left':
-            addDevLog('Peer left the room');
-            cleanupWebRTC();
-            break;
-          case 'receive_offer':
-            setPeerId(msg.data.fromUserId);
-            peerIdRef.current = msg.data.fromUserId;
-            handleReceiveOffer(msg.data.offer, msg.data.fromUserId);
-            break;
-          case 'receive_answer':
-            handleReceiveAnswer(msg.data.answer);
-            break;
-          case 'receive_ice_candidate':
-            handleReceiveIceCandidate(msg.data.candidate);
-            break;
-          case 'error_message':
-            addDevLog(`Server Error: ${msg.data.message}`, 'error');
-            Alert.alert('Server Error', msg.data.message);
-            break;
-          case 'pong':
-            break;
-          default:
-            addDevLog(`Unknown message: ${msg.type}`);
-        }
-      } catch (err) {
-        addDevLog(`WS message parsing error: ${err.message}`, 'error');
+    if (parsed.type === DC_MESSAGE_TYPES.FILE_REJECT) {
+      addDevLog('Peer rejected file offer');
+      setIsUploading(false);
+      setSenderCurrentFile(null);
+      Alert.alert('File Rejected', 'The peer rejected the file transfer.');
+      return;
+    }
+
+    if (parsed.type === DC_MESSAGE_TYPES.FILE_COMPLETE) {
+      await receiverWriteQueueRef.current;
+
+      const completedFileName = receiverFileMetaRef.current?.fileName || payload.name || 'download_file';
+      const completedFileSize = receiverFileMetaRef.current?.sizeBytes || receiverBytesRef.current;
+      const completedFileUri = downloadedFileUriRef.current;
+
+      const newReceivedFile = {
+        id: Math.random().toString(36).substring(2, 9) + Date.now().toString(36),
+        name: completedFileName,
+        size: completedFileSize,
+        uri: completedFileUri,
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      };
+      setReceivedFiles((prev) => [newReceivedFile, ...prev]);
+
+      const totalFiles = payload.totalFiles || 1;
+      const fileIndex = payload.fileIndex !== undefined ? payload.fileIndex : 0;
+      const isLastFile = payload.isLast || fileIndex === totalFiles - 1;
+
+      if (isLastFile) {
+        isBatchAcceptActiveRef.current = false;
+        setIsDownloading(false);
+        setReceiverProgress(100);
+        setReceiverBatchProgress(100);
+        addDevLog(`All ${totalFiles} file(s) received successfully!`, 'success');
+        Alert.alert('Download Complete', `Saved ${totalFiles} file(s) to device.`);
+      } else {
+        setReceiverProgress(100);
+        addDevLog(`Received file (${fileIndex + 1}/${totalFiles}): ${completedFileName}`);
       }
-    };
+    }
+  };
 
-    ws.onclose = () => {
-      setSocketConnected(false);
-      stopHeartbeat();
-      addDevLog('WebSocket closed', 'warn');
-      if (!intentionalCloseRef.current) {
-        reconnectTimeoutRef.current = setTimeout(connectWebSocket, RECONNECT_DELAY);
-      }
-    };
+  handleDataChannelMessageRef.current = handleDataChannelMessage;
 
-    ws.onerror = () => {
-      addDevLog('WebSocket error', 'error');
-    };
-  }, [userId, addDevLog, startHeartbeat, stopHeartbeat, cleanupWebRTC]);
-
+  // Initialize @oxidrop/core SignalingClient & WebRTCSession
   useEffect(() => {
-    connectWebSocket();
-    return () => {
-      intentionalCloseRef.current = true;
-      if (socketRef.current) {
-        socketRef.current.close();
+    const signaling = new SignalingClient({
+      userId,
+      wsUrl: WS_HOST,
+      apiUrl: API_HOST,
+    });
+    signalingRef.current = signaling;
+
+    const webrtc = new WebRTCSession({
+      signaling,
+      getIceConfig: () => iceConfigurationRef.current,
+      isHost: () => isHostRef.current,
+      webrtcImpl: {
+        RTCPeerConnection,
+        RTCIceCandidate,
+        RTCSessionDescription,
+      },
+    });
+    webrtcRef.current = webrtc;
+
+    signaling.on('log', ({ message, category }) => addDevLog(message, category));
+    signaling.on('connected', (isOpen) => {
+      setSocketConnected(isOpen);
+      if (isOpen) {
+        signaling.fetchIceServers().then(({ iceServers, fromFallback }) => {
+          if (!fromFallback) {
+            iceConfigurationRef.current = { iceServers };
+            addDevLog('Fetched dynamic ICE servers');
+          } else {
+            addDevLog('Using fallback STUN servers', 'warn');
+          }
+        });
       }
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
+    });
+
+    signaling.on(WS_EVENTS.REGISTERED, () => addDevLog('Registered on server'));
+    signaling.on(WS_EVENTS.ROOM_CREATED, (data) => {
+      setRoomCode(data.roomCode);
+      setIsHost(true);
+      isHostRef.current = true;
+      addDevLog(`Room created: ${data.roomCode}`);
+    });
+    signaling.on(WS_EVENTS.PEER_JOINED, (data) => {
+      setPeerId(data.peerId);
+      peerIdRef.current = data.peerId;
+      addDevLog(`Peer joined room: ${data.peerId}`);
+      if (isHostRef.current) {
+        webrtc.initiateAsHost(data.peerId);
       }
-      stopHeartbeat();
+    });
+    signaling.on(WS_EVENTS.PEER_LEFT, () => {
+      addDevLog('Peer left the room');
       cleanupWebRTC();
+    });
+    signaling.on(WS_EVENTS.RECEIVE_OFFER, (data) => {
+      setPeerId(data.fromUserId);
+      peerIdRef.current = data.fromUserId;
+      webrtc.handleOffer(data.offer, data.fromUserId);
+    });
+    signaling.on(WS_EVENTS.RECEIVE_ANSWER, (data) => {
+      webrtc.handleAnswer(data.answer);
+    });
+    signaling.on(WS_EVENTS.RECEIVE_ICE_CANDIDATE, (data) => {
+      webrtc.handleIceCandidate(data.candidate);
+    });
+    signaling.on(WS_EVENTS.ERROR_MESSAGE, (data) => {
+      addDevLog(`Server Error: ${data.message}`, 'error');
+      Alert.alert('Server Error', data.message);
+    });
+
+    webrtc.on('log', ({ message, category }) => addDevLog(message, category));
+    webrtc.on('stats', (stats) => setWebrtcStats(stats));
+    webrtc.on('peer_connected', (connected) => setPeerConnected(connected));
+    webrtc.on('datachannel_open', (dc) => {
+      dataChannelRef.current = dc;
+      addDevLog('DataChannel open');
+    });
+    webrtc.on('datachannel_close', () => {
+      addDevLog('DataChannel closed');
+      dataChannelRef.current = null;
+    });
+    webrtc.on('datachannel_message', ({ event }) => {
+      handleDataChannelMessageRef.current?.(event);
+    });
+
+    signaling.connect();
+
+    return () => {
+      signaling.disconnect();
+      webrtc.cleanup();
     };
-  }, [connectWebSocket, stopHeartbeat, cleanupWebRTC]);
+  }, [userId, addDevLog, cleanupWebRTC]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextAppState) => {
       if (appStateRef.current.match(/inactive|background/) && nextAppState === 'active') {
-        if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) {
-          addDevLog('App foregrounded, reconnecting WebSocket...');
-          connectWebSocket();
-        }
+        addDevLog('App foregrounded, verifying WebSocket...');
+        signalingRef.current?.ensureConnected();
       }
       appStateRef.current = nextAppState;
     });
     return () => subscription.remove();
-  }, [connectWebSocket, addDevLog]);
+  }, [addDevLog]);
 
   const createRoom = useCallback(() => {
-    sendSignalingMessage({ type: 'create_room', data: { userId } });
-  }, [userId]);
+    signalingRef.current?.createRoom();
+  }, []);
 
   const joinRoom = useCallback((code) => {
     if (!code) return;
-    const rc = code.toLowerCase();
-    sendSignalingMessage({ type: 'join_room', data: { roomCode: rc, userId } });
-    setRoomCode(rc);
     setIsHost(false);
-  }, [userId]);
+    isHostRef.current = false;
+    const res = signalingRef.current?.joinRoom(code, { hexOnly: false });
+    if (res?.roomCode) {
+      setRoomCode(res.roomCode);
+    }
+  }, []);
 
   const leaveRoom = useCallback(() => {
     if (roomCode) {
-      sendSignalingMessage({ type: 'leave_room', data: { roomCode } });
+      signalingRef.current?.leaveRoom(roomCode);
       setRoomCode(null);
       cleanupWebRTC();
     }
@@ -788,7 +547,7 @@ export const useOxiDropMobile = () => {
       });
       if (res.canceled || !res.assets || res.assets.length === 0) return;
 
-      const newFiles = res.assets.map(asset => ({
+      const newFiles = res.assets.map((asset) => ({
         id: Math.random().toString(36).substring(2, 9) + Date.now().toString(36),
         uri: asset.uri,
         name: asset.name,
@@ -796,9 +555,9 @@ export const useOxiDropMobile = () => {
         mimeType: asset.mimeType,
       }));
 
-      setSelectedFiles(prev => {
-        const existingUris = new Set(prev.map(f => f.uri));
-        const filtered = newFiles.filter(f => !existingUris.has(f.uri));
+      setSelectedFiles((prev) => {
+        const existingUris = new Set(prev.map((f) => f.uri));
+        const filtered = newFiles.filter((f) => !existingUris.has(f.uri));
         const updated = [...prev, ...filtered];
         addDevLog(`Selected ${newFiles.length} file(s) (Total: ${updated.length} files)`);
         return updated;
@@ -809,7 +568,7 @@ export const useOxiDropMobile = () => {
   };
 
   const removeSelectedFile = (id) => {
-    setSelectedFiles(prev => prev.filter(f => f.id !== id));
+    setSelectedFiles((prev) => prev.filter((f) => f.id !== id));
   };
 
   const clearSelectedFiles = () => {
@@ -832,19 +591,22 @@ export const useOxiDropMobile = () => {
     const firstFile = files[0];
     const totalFiles = files.length;
     const batchTotalSize = totalUploadBytesRef.current;
-    const batchFiles = files.map(f => ({ name: f.name, size: f.size }));
+    const batchFiles = files.map((f) => ({ name: f.name, size: f.size }));
 
-    dataChannelRef.current.send(JSON.stringify({
-      type: 'file_offer',
-      name: firstFile.name,
-      size: firstFile.size,
-      fileIndex: 0,
-      totalFiles,
-      batchTotalSize,
-      batchFiles,
-    }));
+    dataChannelRef.current.send(
+      buildFileOfferPacket({
+        name: firstFile.name,
+        size: firstFile.size,
+        fileIndex: 0,
+        totalFiles,
+        batchTotalSize,
+        batchFiles,
+      })
+    );
 
-    addDevLog(`Sent file offer for ${totalFiles > 1 ? `${totalFiles} files (${formatBytes(batchTotalSize)})` : firstFile.name}`);
+    addDevLog(
+      `Sent file offer for ${totalFiles > 1 ? `${totalFiles} files (${formatBytes(batchTotalSize)})` : firstFile.name}`
+    );
   };
 
   // ── Multi-File Accept / Reject ──
@@ -876,23 +638,24 @@ export const useOxiDropMobile = () => {
     setReceiverProgress(0);
     setIsDownloading(true);
     receiverBytesRef.current = 0;
-    receiverSpeedBytesRef.current = 0;
-    receiverSpeedTimeRef.current = Date.now();
+    receiverMeterRef.current.reset();
     receiverWriteQueueRef.current = Promise.resolve();
 
-    FileSystem.writeAsStringAsync(targetUri, '', { encoding: 'utf8' }).then(() => {
-      dataChannelRef.current?.send(JSON.stringify({ type: 'file_accept' }));
-      setIncomingFileOffer(null);
-      addDevLog(`Accepted file offer (${(offer.fileIndex || 0) + 1}/${offer.totalFiles || 1}): ${offer.name}`);
-    }).catch(err => {
-      Alert.alert('Error', 'Could not initialize download file.');
-      setIsDownloading(false);
-    });
+    FileSystem.writeAsStringAsync(targetUri, '', { encoding: 'utf8' })
+      .then(() => {
+        dataChannelRef.current?.send(buildFileAcceptPacket());
+        setIncomingFileOffer(null);
+        addDevLog(`Accepted file offer (${(offer.fileIndex || 0) + 1}/${offer.totalFiles || 1}): ${offer.name}`);
+      })
+      .catch(() => {
+        Alert.alert('Error', 'Could not initialize download file.');
+        setIsDownloading(false);
+      });
   };
 
   const rejectFileOffer = () => {
     if (!incomingFileOffer || !dataChannelRef.current) return;
-    dataChannelRef.current.send(JSON.stringify({ type: 'file_reject' }));
+    dataChannelRef.current.send(buildFileRejectPacket());
     setIncomingFileOffer(null);
     isBatchAcceptActiveRef.current = false;
     addDevLog('Rejected file offer');
@@ -900,8 +663,8 @@ export const useOxiDropMobile = () => {
 
   const sendChatMessage = (text) => {
     if (!text.trim() || !dataChannelRef.current) return;
-    dataChannelRef.current.send(JSON.stringify({ type: 'chat', text }));
-    setChatMessages(prev => [
+    dataChannelRef.current.send(buildChatPacket(text));
+    setChatMessages((prev) => [
       ...prev,
       {
         id: Math.random().toString(),
@@ -945,7 +708,7 @@ export const useOxiDropMobile = () => {
 
     // Multi-file selection & sender
     selectedFiles,
-    selectedFile: selectedFiles[0] || null, // backward compatibility
+    selectedFile: selectedFiles[0] || null,
     senderProgress,
     senderBatchProgress,
     senderCurrentFile,
@@ -967,7 +730,7 @@ export const useOxiDropMobile = () => {
     leaveRoom,
 
     pickFiles,
-    pickFile: pickFiles, // backward compatibility
+    pickFile: pickFiles,
     removeSelectedFile,
     clearSelectedFiles,
     sendFileOffer,
