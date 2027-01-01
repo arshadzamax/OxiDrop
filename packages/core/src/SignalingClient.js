@@ -29,7 +29,7 @@ export class SignalingClient {
     wsUrl,
     apiUrl = '',
     WebSocketImpl = typeof WebSocket !== 'undefined' ? WebSocket : null,
-    fetchImpl = typeof fetch !== 'undefined' ? fetch : null,
+    fetchImpl = typeof fetch !== 'undefined' ? (...args) => fetch(...args) : null,
     heartbeatIntervalMs = PROTOCOL_TIMINGS.HEARTBEAT_INTERVAL_MS,
     reconnectDelayMs = PROTOCOL_TIMINGS.RECONNECT_DELAY_MS,
   }) {
@@ -241,7 +241,8 @@ export class SignalingClient {
     }
 
     try {
-      const res = await this.fetchImpl(`${this.apiUrl}/api/webrtc/ice-servers`);
+      const fetchFn = this.fetchImpl;
+      const res = await fetchFn(`${this.apiUrl}/api/webrtc/ice-servers`);
       if (!res.ok) {
         return fallback;
       }

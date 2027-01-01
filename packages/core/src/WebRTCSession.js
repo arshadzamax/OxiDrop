@@ -157,7 +157,7 @@ export class WebRTCSession {
         return;
       }
 
-      this.cleanup({ keepSelectedFile: true });
+      this.cleanup({ keepSelectedFile: true, preserveIceQueue: true });
       this.peerId = senderId;
       this.log('Creating RTCPeerConnection as joiner...');
 
@@ -205,10 +205,10 @@ export class WebRTCSession {
   }
 
   async handleIceCandidate(candidate) {
-    if (!this.pc || !this.RTCIceCandidateImpl || !candidate) return;
+    if (!this.RTCIceCandidateImpl || !candidate) return;
 
-    if (!this.pc.remoteDescription) {
-      this.log('Queueing remote ICE candidate (remoteDescription not set yet)', 'ice');
+    if (!this.pc || !this.pc.remoteDescription) {
+      this.log('Queueing remote ICE candidate (peer connection or remoteDescription not ready yet)', 'ice');
       this.remoteIceQueue.push(candidate);
       return;
     }
@@ -451,7 +451,9 @@ export class WebRTCSession {
     this.clearConnectionTimeout();
     this.clearDisconnectGraceTimer();
     this.stopStatsMonitoring();
-    this.remoteIceQueue = [];
+    if (!options.preserveIceQueue) {
+      this.remoteIceQueue = [];
+    }
 
     this.emit('stats', {
       active: false,

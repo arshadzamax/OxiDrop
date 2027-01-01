@@ -142,3 +142,35 @@ test('WebRTCSession handles guest offer and in-place ICE restart offers', async 
 
   session.cleanup();
 });
+
+test('WebRTCSession queues ICE candidates arriving before offer and flushes after handleOffer', async () => {
+  MockRTCPeerConnection.instances = [];
+  const signaling = {
+    isOpen: () => true,
+    sendOffer: () => {},
+    sendAnswer: () => {},
+    sendIceCandidate: () => {},
+  };
+
+  const session = new WebRTCSession({
+    signaling,
+    isHost: () => false,
+    webrtcImpl: {
+      RTCPeerConnection: MockRTCPeerConnection,
+      RTCSessionDescription: FakeDesc,
+      RTCIceCandidate: FakeCand,
+    },
+    statsIntervalMs: 60000,
+    connectionTimeoutMs: 60000,
+  });
+
+  // Candidate arrives BEFORE offer (this.pc is still null)
+  await session.handleIceCandidate({ candidate: 'candidate:1 1 udp 1 127.0.0.1 9000 typ host' });
+  await session.handleOffer('v=0\r\noffer', 'host-2');
+
+  const pc = MockRTCPeerConnection.instances[0];
+  assert.equal(pc.addedCandidates.length, 1);
+  assert.equal(pc.addedCandidates[0].candidate.includes('127.0.0.1'), true);
+
+  session.cleanup();
+});

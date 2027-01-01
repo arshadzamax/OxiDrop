@@ -268,6 +268,17 @@ export function useOxiDrop() {
       webrtc.handleIceCandidate(data.candidate);
     });
 
+    signaling.on(WS_EVENTS.ERROR_MESSAGE, (data) => {
+      const msg = data?.message || 'Signaling error';
+      addDevLog(`Server Error: ${msg}`, 'error');
+      addNotification(msg, 'error');
+      if (!peerIdRef.current) {
+        setRoomCode('');
+        setIsHost(false);
+        isHostRef.current = false;
+      }
+    });
+
     webrtc.on('log', ({ message, category }) => addDevLog(message, category));
     webrtc.on('stats', (stats) => setWebrtcStats(stats));
     webrtc.on('connection_error', (errType) => {
@@ -334,15 +345,18 @@ export function useOxiDrop() {
 
   // Listen to visibility and focus events to reconnect instantly on mobile browsers
   useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
+    const handleVisibilityChange = (event) => {
+      if (document.visibilityState !== 'visible') return;
+
+      const socketNeedsReconnect = !signalingRef.current?.isOpen();
+      if (event.type === 'visibilitychange' || socketNeedsReconnect) {
         addDevLog('Tab became active. Verifying connection & Wake Lock...', 'signaling');
-        if (peerConnected) {
-          requestWakeLock();
-        }
-        signalingRef.current?.ensureConnected();
-        webrtcRef.current?.recoverIfFailed();
       }
+      if (peerConnected) {
+        requestWakeLock();
+      }
+      signalingRef.current?.ensureConnected();
+      webrtcRef.current?.recoverIfFailed();
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);

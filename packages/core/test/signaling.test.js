@@ -116,4 +116,24 @@ test('SignalingClient.fetchIceServers handles TURN discovery and offline fallbac
   assert.equal(fallbackRes.hasTurn, false);
   assert.equal(fallbackRes.fromFallback, true);
   assert.ok(fallbackRes.iceServers.length >= 1);
+
+  // Strict browser Window receiver check: fetch throws Illegal invocation if bound to SignalingClient
+  function strictWindowFetch() {
+    if (this !== undefined && this !== globalThis) {
+      throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+    }
+    return Promise.resolve({
+      ok: true,
+      json: async () => ({ iceServers: [{ urls: 'turn:strict.test:443' }] }),
+    });
+  }
+  const strictClient = new SignalingClient({
+    userId: 'u2',
+    wsUrl: 'ws://localhost:5000',
+    apiUrl: 'http://localhost:5000',
+    fetchImpl: strictWindowFetch,
+  });
+  const strictRes = await strictClient.fetchIceServers();
+  assert.equal(strictRes.fromFallback, false);
+  assert.equal(strictRes.hasTurn, true);
 });
