@@ -8,10 +8,17 @@ export function ThreeBackground() {
     const container = containerRef.current;
     if (!container) return;
 
-    // 1. Scene Setup
+    // 1. Scene Setup (gracefully degrade if WebGL is unavailable or blocked)
+    let renderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    } catch (err) {
+      console.warn('WebGL background disabled (context unavailable):', err?.message || err);
+      return;
+    }
+
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     
     renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
