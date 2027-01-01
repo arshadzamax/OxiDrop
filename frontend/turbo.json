@@ -3,6 +3,7 @@
   "extends": ["//"],
   "tasks": {
     "build": {
+      "env": ["VITE_API_HOST", "VITE_WS_HOST"],
       "outputs": ["dist/**"]
     }
   }

@@ -1,6 +1,7 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "ui": "tui",
+  "globalEnv": ["VITE_API_HOST", "VITE_WS_HOST"],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
