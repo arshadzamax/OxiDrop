@@ -1,6 +1,7 @@
 # Node.js
 **/node_modules/
 **/dist/
+.turbo/
 .env
 *.env
 .env.local
