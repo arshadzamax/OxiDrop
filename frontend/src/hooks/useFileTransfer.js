@@ -1,5 +1,17 @@
-import { useState, useEffect, useRef } from 'react';
-import { sanitizeFileName, formatBytes } from '../utils/helpers';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  DC_MESSAGE_TYPES,
+  TRANSFER_CONFIG,
+  sanitizeFileName,
+  formatBytes,
+  createTransferMeter,
+  parseDataChannelPayload,
+  streamChunksWithBackpressure,
+  buildFileOfferPacket,
+  buildFileAcceptPacket,
+  buildFileRejectPacket,
+  buildFileCompletePacket,
+} from '@oxidrop/core';
 import {
   isOpfsSupported,
   createOpfsTempWriter,
@@ -9,20 +21,21 @@ import {
 } from '../utils/opfsStorage';
 import { FEATURE_FLAGS } from '../config/features';
 
-
 /**
- * useFileTransfer — A custom hook to isolate WebRTC file transfer logic.
- * Handles sender file chunking, receiver file assembly, File System Access API writing,
- * backpressure flow control, progress states, and speed calculations.
+ * useFileTransfer — Web/Desktop React adapter over @oxidrop/core's TransferProtocol.
+ * Preserves the 3-tier browser storage cascade (File System Access -> OPFS -> In-Memory)
+ * and Tauri native Iroh QUIC bridge while delegating framing, chunking, and flow control to @oxidrop/core.
  */
 const isTauri = typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__;
-let invoke = () => Promise.reject("Not running inside Tauri context");
+let invoke = () => Promise.reject('Not running inside Tauri context');
 if (isTauri) {
-  import('@tauri-apps/api/core').then(m => {
-    invoke = m.invoke;
-  }).catch(err => {
-    console.error("Failed to load Tauri core invoke client:", err);
-  });
+  import('@tauri-apps/api/core')
+    .then((m) => {
+      invoke = m.invoke;
+    })
+    .catch((err) => {
+      console.error('Failed to load Tauri core invoke client:', err);
+    });
 }
 
 export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cleanupWebRTC }) {
@@ -51,7 +64,7 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
   const [irohDownloadTicket, setIrohDownloadTicket] = useState('');
   const [isIrohDownloading, setIsIrohDownloading] = useState(false);
   const [irohDownloadProgress, setIrohDownloadProgress] = useState(0);
-  const [irohSpeed, setIrohSpeed] = useState(0); // in bytes/sec
+  const [irohSpeed, setIrohSpeed] = useState(0);
   const [irohTransferredBytes, setIrohTransferredBytes] = useState(0);
   const [irohTotalBytes, setIrohTotalBytes] = useState(0);
   const [irohTargetFileName, setIrohTargetFileName] = useState('');
@@ -70,52 +83,54 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
     let unlistenProgress = null;
     let unlistenLog = null;
     let unlistenTelemetry = null;
-    import('@tauri-apps/api/event').then(m => {
-      m.listen('iroh-progress', (event) => {
-        const { bytes_transferred, total_bytes, speed_bytes_per_sec, percent, status } = event.payload || {};
-        if (typeof percent === 'number') {
-          setIrohDownloadProgress(Math.min(100, Math.max(0, Math.round(percent))));
-        }
-        if (typeof bytes_transferred === 'number') {
-          setIrohTransferredBytes(bytes_transferred);
-        }
-        if (typeof total_bytes === 'number' && total_bytes > 0) {
-          setIrohTotalBytes(total_bytes);
-        }
-        if (typeof speed_bytes_per_sec === 'number') {
-          setIrohSpeed(speed_bytes_per_sec);
-        }
-      }).then(unlisten => {
-        unlistenProgress = unlisten;
-      });
-
-      m.listen('iroh-log', (event) => {
-        const logMsg = typeof event.payload === 'string' ? event.payload : JSON.stringify(event.payload);
-        if (logMsg && addDevLog) {
-          addDevLog(`[Iroh] ${logMsg}`, 'stream');
-        }
-      }).then(unlisten => {
-        unlistenLog = unlisten;
-      });
-
-      m.listen('iroh-telemetry', (event) => {
-        const payload = event.payload || {};
-        const isActive = payload.state !== 'idle' && payload.state !== 'completed' && payload.state !== 'failed';
-        setIrohTelemetry({
-          active: isActive,
-          state: payload.state || 'active',
-          nodeId: payload.node_id || '',
-          relayUrl: payload.relay_url || null,
-          transport: payload.transport || 'QUIC',
-          latencyMs: payload.latency_ms || null,
+    import('@tauri-apps/api/event')
+      .then((m) => {
+        m.listen('iroh-progress', (event) => {
+          const { bytes_transferred, total_bytes, speed_bytes_per_sec, percent } = event.payload || {};
+          if (typeof percent === 'number') {
+            setIrohDownloadProgress(Math.min(100, Math.max(0, Math.round(percent))));
+          }
+          if (typeof bytes_transferred === 'number') {
+            setIrohTransferredBytes(bytes_transferred);
+          }
+          if (typeof total_bytes === 'number' && total_bytes > 0) {
+            setIrohTotalBytes(total_bytes);
+          }
+          if (typeof speed_bytes_per_sec === 'number') {
+            setIrohSpeed(speed_bytes_per_sec);
+          }
+        }).then((unlisten) => {
+          unlistenProgress = unlisten;
         });
-        if (payload.log && addDevLog) {
-          addDevLog(`[Iroh Telemetry] ${payload.state.toUpperCase()}: ${payload.log}`, 'stream');
-        }
-      }).then(unlisten => {
-        unlistenTelemetry = unlisten;
-      });
-    }).catch(err => console.error("Failed to setup Tauri event listener:", err));
+
+        m.listen('iroh-log', (event) => {
+          const logMsg = typeof event.payload === 'string' ? event.payload : JSON.stringify(event.payload);
+          if (logMsg && addDevLog) {
+            addDevLog(`[Iroh] ${logMsg}`, 'stream');
+          }
+        }).then((unlisten) => {
+          unlistenLog = unlisten;
+        });
+
+        m.listen('iroh-telemetry', (event) => {
+          const payload = event.payload || {};
+          const isActive = payload.state !== 'idle' && payload.state !== 'completed' && payload.state !== 'failed';
+          setIrohTelemetry({
+            active: isActive,
+            state: payload.state || 'active',
+            nodeId: payload.node_id || '',
+            relayUrl: payload.relay_url || null,
+            transport: payload.transport || 'QUIC',
+            latencyMs: payload.latency_ms || null,
+          });
+          if (payload.log && addDevLog) {
+            addDevLog(`[Iroh Telemetry] ${payload.state.toUpperCase()}: ${payload.log}`, 'stream');
+          }
+        }).then((unlisten) => {
+          unlistenTelemetry = unlisten;
+        });
+      })
+      .catch((err) => console.error('Failed to setup Tauri event listener:', err));
 
     return () => {
       if (unlistenProgress) unlistenProgress();
@@ -212,11 +227,11 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
         setIsIrohDownloading(false);
         return;
       }
-      
+
       addDevLog(`Starting download. Storing in: ${outputDir}`, 'stream');
-      const destFile = await invoke('download_from_iroh', { 
-        ticketStr: irohDownloadTicket.trim(), 
-        outputDir 
+      const destFile = await invoke('download_from_iroh', {
+        ticketStr: irohDownloadTicket.trim(),
+        outputDir,
       });
       setIrohDownloadProgress(100);
       addDevLog(`Iroh download finished! File saved with original extension to: ${destFile}`, 'stream');
@@ -235,28 +250,48 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
   const fileWritableRef = useRef(null);
   const opfsContextRef = useRef(null);
 
-  // Keep refs up-to-date with state values
-  useEffect(() => { selectedFileRef.current = selectedFile; }, [selectedFile]);
-  useEffect(() => { receiverFileMetaRef.current = receiverFileMeta; }, [receiverFileMeta]);
+  useEffect(() => {
+    selectedFileRef.current = selectedFile;
+  }, [selectedFile]);
+  useEffect(() => {
+    receiverFileMetaRef.current = receiverFileMeta;
+  }, [receiverFileMeta]);
 
   // Receiver chunk buffering
   const receiverBufRef = useRef([]);
   const receiverBytesRef = useRef(0);
-  const receiverSpeedBytesRef = useRef(0);
-  const receiverSpeedTimeRef = useRef(performance.now());
   const receiverLastLoggedPctRef = useRef(-1);
-  const receiverLastProgressTimeRef = useRef(0);
   const receiverWriteQueueRef = useRef(Promise.resolve());
   const receiverWriteBufferRef = useRef([]);
   const receiverWriteBufferSizeRef = useRef(0);
 
+  const receiverMeterRef = useRef(null);
+  if (!receiverMeterRef.current) {
+    receiverMeterRef.current = createTransferMeter({
+      onSpeed: (_bps, mbps) => setReceiverTransferSpeed(mbps),
+      onProgress: (progressPct, totalReceived) => {
+        setReceiverProgress(progressPct);
+        const meta = receiverFileMetaRef.current;
+        if (meta && progressPct % 10 === 0 && progressPct !== receiverLastLoggedPctRef.current) {
+          addDevLog(
+            `Received chunk: ${formatBytes(totalReceived)} / ${formatBytes(meta.sizeBytes)} (${progressPct}%)`,
+            'stream'
+          );
+          receiverLastLoggedPctRef.current = progressPct;
+        }
+      },
+    });
+  }
+
   // On mount, sweep any stale OPFS temporary transfer files from prior sessions
   useEffect(() => {
-    cleanStaleOpfsTempFiles().then(cleaned => {
-      if (cleaned > 0 && addDevLog) {
-        addDevLog(`Swept ${cleaned} orphaned OPFS temporary file(s) from previous session.`, 'system');
-      }
-    }).catch(() => {});
+    cleanStaleOpfsTempFiles()
+      .then((cleaned) => {
+        if (cleaned > 0 && addDevLog) {
+          addDevLog(`Swept ${cleaned} orphaned OPFS temporary file(s) from previous session.`, 'system');
+        }
+      })
+      .catch(() => {});
   }, [addDevLog]);
 
   // Clean up any lingering OPFS or disk write handles on unmount
@@ -275,16 +310,16 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
     };
   }, []);
 
-  const clearSelectedFile = () => {
+  const clearSelectedFile = useCallback(() => {
     setSelectedFile(null);
     setSenderProgress(0);
     setSenderTransferSpeed(0);
     setIsUploading(false);
     setFileOfferPending(false);
     if (addDevLog) addDevLog('Selected file cleared.', 'system');
-  };
+  }, [addDevLog]);
 
-  const resetTransferState = (options = {}) => {
+  const resetTransferState = useCallback((options = {}) => {
     const shouldKeepFile = options.keepSelectedFile ?? FEATURE_FLAGS.PERSIST_SELECTED_FILE_ON_DISCONNECT;
     if (!shouldKeepFile) {
       setSelectedFile(null);
@@ -318,50 +353,27 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
 
     receiverBufRef.current = [];
     receiverBytesRef.current = 0;
-    receiverSpeedBytesRef.current = 0;
     receiverLastLoggedPctRef.current = -1;
-    receiverLastProgressTimeRef.current = 0;
+    receiverMeterRef.current?.reset();
     receiverWriteBufferRef.current = [];
     receiverWriteBufferSizeRef.current = 0;
     receiverWriteQueueRef.current = Promise.resolve();
-  };
-
+  }, []);
 
   // ── Receiver: Chunk Accumulator & disk writer ──
-  const handleReceiveChunk = (data) => {
-    receiverBytesRef.current += data.byteLength;
-    receiverSpeedBytesRef.current += data.byteLength;
-    const now = performance.now();
-
-    // Throttle speed calculation to once every 500ms
-    if (now - receiverSpeedTimeRef.current >= 500) {
-      const elapsed = (now - receiverSpeedTimeRef.current) / 1000;
-      setReceiverTransferSpeed(((receiverSpeedBytesRef.current / (1024 * 1024)) / elapsed).toFixed(2));
-      receiverSpeedBytesRef.current = 0;
-      receiverSpeedTimeRef.current = now;
-    }
-
+  const handleReceiveChunk = (bytes) => {
+    receiverBytesRef.current += bytes.byteLength;
     const meta = receiverFileMetaRef.current;
-    if (!meta) return;
-
-    // Throttle React progress state updates: update every 100ms or on completion
-    if (now - receiverLastProgressTimeRef.current >= 100 || receiverBytesRef.current >= meta.sizeBytes) {
-      const progressPct = Math.round((receiverBytesRef.current / meta.sizeBytes) * 100);
-      setReceiverProgress(progressPct);
-      receiverLastProgressTimeRef.current = now;
-
-      if (progressPct % 10 === 0 && progressPct !== receiverLastLoggedPctRef.current) {
-        addDevLog(`Received chunk: ${formatBytes(receiverBytesRef.current)} / ${formatBytes(meta.sizeBytes)} (${progressPct}%)`, 'stream');
-        receiverLastLoggedPctRef.current = progressPct;
-      }
+    if (meta) {
+      receiverMeterRef.current.record(bytes.byteLength, receiverBytesRef.current, meta.sizeBytes);
     }
 
     if (fileWritableRef.current) {
       // Buffer chunks up to 2MB before flushing to disk stream to minimize disk IPC
-      receiverWriteBufferRef.current.push(data);
-      receiverWriteBufferSizeRef.current += data.byteLength;
+      receiverWriteBufferRef.current.push(bytes);
+      receiverWriteBufferSizeRef.current += bytes.byteLength;
 
-      if (receiverWriteBufferSizeRef.current >= 2 * 1024 * 1024) {
+      if (receiverWriteBufferSizeRef.current >= TRANSFER_CONFIG.WEB.DISK_FLUSH_BATCH_SIZE) {
         const chunksToWrite = receiverWriteBufferRef.current;
         receiverWriteBufferRef.current = [];
         receiverWriteBufferSizeRef.current = 0;
@@ -377,7 +389,7 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
         });
       }
     } else {
-      receiverBufRef.current.push(data);
+      receiverBufRef.current.push(bytes);
     }
   };
 
@@ -421,7 +433,10 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
           }
         }
 
-        addDevLog(`OPFS sandboxed stream initialized (${opfsContext.tempFileName})${quotaInfo}. Zero-RAM streaming active.`, 'stream');
+        addDevLog(
+          `OPFS sandboxed stream initialized (${opfsContext.tempFileName})${quotaInfo}. Zero-RAM streaming active.`,
+          'stream'
+        );
         return;
       } catch (err) {
         console.warn('OPFS initialization failed. Falling back to in-memory buffering.', err);
@@ -429,7 +444,7 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
       }
     }
 
-    // Tier 3: In-Memory ArrayBuffer buffer fallback
+    // Tier 3: In-Memory ArrayBuffer fallback
     fileWritableRef.current = null;
     opfsContextRef.current = null;
     receiverBufRef.current = [];
@@ -439,7 +454,7 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
   const finalizeReceivedFile = async () => {
     const meta = receiverFileMetaRef.current;
     if (!meta) return;
-    receiverFileMetaRef.current = null; // Clear immediately to block duplicate execution
+    receiverFileMetaRef.current = null;
 
     setIsDownloading(false);
     setReceiverProgress(100);
@@ -447,7 +462,6 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
     addDevLog('All file bytes received successfully. Saving file...', 'stream');
 
     if (fileWritableRef.current) {
-      // Flush any remaining buffered chunks
       if (receiverWriteBufferRef.current.length > 0) {
         const remainingBlob = new Blob(receiverWriteBufferRef.current);
         receiverWriteBufferRef.current = [];
@@ -499,133 +513,72 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
       addNotification('File downloaded successfully!', 'success');
     }
 
-    // Reset receiver accumulators for next transfer
     receiverBufRef.current = [];
     receiverBytesRef.current = 0;
-    receiverSpeedBytesRef.current = 0;
     receiverLastLoggedPctRef.current = -1;
-    receiverLastProgressTimeRef.current = 0;
+    receiverMeterRef.current?.reset();
   };
 
-  // ── Sender: Pipeline Stream Loops (Async Pipelined Chunking) ──
+  // ── Sender: Pipeline Stream Loops via @oxidrop/core ──
   const startFileStreaming = async (dc) => {
-    if (!selectedFileRef.current) return;
     const file = selectedFileRef.current;
-    const chunkSize = 65536; // 64KB (Optimal WebRTC packet)
-    const readBatchSize = 1024 * 1024; // 1MB batch read from disk
-    let currentOffset = 0;
-    let bytesSent = 0;
-    let lastTime = performance.now();
-    let lastProgressTime = 0;
-    let lastLoggedPct = -1;
+    if (!file) return;
 
+    let lastLoggedPct = -1;
     addDevLog(`Starting high-speed file stream: ${file.name} (${formatBytes(file.size)})`, 'stream');
 
-    // High throughput WebRTC buffer settings
-    // 2MB low threshold & 8MB high ceiling to prevent SCTP pipe starvation
-    const BUFFER_LOW_THRESHOLD = 2 * 1024 * 1024; // 2MB
-    const BUFFER_HIGH_CEILING = 8 * 1024 * 1024;   // 8MB
-
-    dc.bufferedAmountLowThreshold = BUFFER_LOW_THRESHOLD;
-    dc.onbufferedamountlow = () => {
-      stream();
-    };
-
-    let isStreaming = false; // Thread-safe async execution lock
-    let isCompleted = false; // Thread-safe completion lock
-
-    const stream = async () => {
-      if (dc.readyState !== 'open') return;
-      if (isCompleted) return;
-      if (isStreaming) return;
-      isStreaming = true;
-
-      try {
-        while (currentOffset < file.size) {
-          // Flow control: keep WebRTC buffer full up to 8MB without overflowing
-          if (dc.bufferedAmount > BUFFER_HIGH_CEILING) {
-            return; // Wait for onbufferedamountlow to fire
-          }
-
-          // Read a 1MB batch from disk in one async operation
-          const batchEnd = Math.min(currentOffset + readBatchSize, file.size);
-          const batchSlice = file.slice(currentOffset, batchEnd);
-          const batchBuffer = await batchSlice.arrayBuffer();
-
-          if (dc.readyState !== 'open') return;
-
-          // Slice and send 64KB chunks from the in-memory batch buffer
-          let batchOffset = 0;
-          while (batchOffset < batchBuffer.byteLength) {
-            if (dc.bufferedAmount > BUFFER_HIGH_CEILING) {
-              break; // Yield and wait for onbufferedamountlow
-            }
-
-            const chunkEnd = Math.min(batchOffset + chunkSize, batchBuffer.byteLength);
-            const chunk = batchBuffer.slice(batchOffset, chunkEnd);
-            dc.send(chunk);
-
-            const sentBytes = chunk.byteLength;
-            batchOffset += sentBytes;
-            currentOffset += sentBytes;
-            bytesSent += sentBytes;
-
-            const now = performance.now();
-            if (now - lastTime >= 500) {
-              const elapsed = (now - lastTime) / 1000;
-              setSenderTransferSpeed(((bytesSent / (1024 * 1024)) / elapsed).toFixed(2));
-              bytesSent = 0;
-              lastTime = now;
-            }
-
-            // Throttle UI progress update to 100ms
-            if (now - lastProgressTime >= 100 || currentOffset >= file.size) {
-              const progressPct = Math.round((currentOffset / file.size) * 100);
-              setSenderProgress(progressPct);
-              lastProgressTime = now;
-
-              if (progressPct % 10 === 0 && progressPct !== lastLoggedPct) {
-                addDevLog(`Sent chunk: ${formatBytes(currentOffset)} / ${formatBytes(file.size)} (${progressPct}%)`, 'stream');
-                lastLoggedPct = progressPct;
-              }
-            }
-          }
+    const senderMeter = createTransferMeter({
+      onSpeed: (_bps, mbps) => setSenderTransferSpeed(mbps),
+      onProgress: (progressPct, currentOffset) => {
+        setSenderProgress(progressPct);
+        if (progressPct % 10 === 0 && progressPct !== lastLoggedPct) {
+          addDevLog(`Sent chunk: ${formatBytes(currentOffset)} / ${formatBytes(file.size)} (${progressPct}%)`, 'stream');
+          lastLoggedPct = progressPct;
         }
+      },
+    });
 
-        if (currentOffset >= file.size) {
-          // De-register listener
-          dc.onbufferedamountlow = null;
-          isCompleted = true;
-
-          // All chunks sent, signal completion
-          setSenderProgress(100);
-          addDevLog('All file chunks pushed. Sending file_complete signal.', 'stream');
-          try {
-            dc.send(JSON.stringify({ type: 'file_complete' }));
-          } catch {}
-          setIsUploading(false);
-          setSenderTransferSpeed(0);
-          addNotification('File sent successfully!', 'success');
+    await streamChunksWithBackpressure({
+      dataChannel: dc,
+      totalSize: file.size,
+      chunkSize: TRANSFER_CONFIG.WEB.CHUNK_SIZE,
+      readBatchSize: TRANSFER_CONFIG.WEB.READ_BATCH_SIZE,
+      highWaterMark: TRANSFER_CONFIG.WEB.HIGH_WATER_MARK,
+      lowWaterMark: TRANSFER_CONFIG.WEB.LOW_WATER_MARK,
+      readSlice: async (start, end) => {
+        const buffer = await file.slice(start, end).arrayBuffer();
+        return new Uint8Array(buffer);
+      },
+      onChunkSent: (sentBytes, currentOffset) => {
+        senderMeter.record(sentBytes, currentOffset, file.size);
+      },
+      onComplete: () => {
+        setSenderProgress(100);
+        addDevLog('All file chunks pushed. Sending file_complete signal.', 'stream');
+        try {
+          dc.send(buildFileCompletePacket());
+        } catch {
+          // Ignore send errors if channel closed immediately after drain
         }
-      } catch (e) {
-        addDevLog('Failed to send chunk via WebRTC: ' + e.message, 'error');
-        console.error('Failed to send chunk via WebRTC:', e);
+        setIsUploading(false);
+        setSenderTransferSpeed(0);
+        addNotification('File sent successfully!', 'success');
+      },
+      onError: (err) => {
+        addDevLog('Failed to send chunk via WebRTC: ' + err.message, 'error');
+        console.error('Failed to send chunk via WebRTC:', err);
         cleanupWebRTC();
         setIsUploading(false);
         setSenderTransferSpeed(0);
-      } finally {
-        isStreaming = false;
-      }
-    };
-
-    stream();
+      },
+    });
   };
 
   // ── Sender: File Selection & Offer triggers ──
   const handleFileChange = (e) => {
     if (e.target.files.length > 0) {
       const file = e.target.files[0];
-      if (file.size > 10 * 1024 * 1024 * 1024 * 1024) { // 10 Terabytes
+      if (file.size > TRANSFER_CONFIG.MAX_FILE_SIZE_BYTES) {
         addNotification('File exceeds the 10TB safety limit.', 'error');
         return;
       }
@@ -643,7 +596,7 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
       return;
     }
     addDevLog(`Offering file to peer: ${file.name} (${formatBytes(file.size)})`, 'stream');
-    dc.send(JSON.stringify({ type: 'file_offer', name: file.name, size: file.size }));
+    dc.send(buildFileOfferPacket({ name: file.name, size: file.size }));
     setFileOfferPending(true);
     setSenderProgress(0);
   };
@@ -659,60 +612,60 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
     setIncomingFileOffer(null);
     setReceiverFileMeta({ fileName: offer.name, sizeBytes: offer.size });
     receiverBytesRef.current = 0;
-    receiverSpeedBytesRef.current = 0;
-    receiverSpeedTimeRef.current = performance.now();
     receiverLastLoggedPctRef.current = -1;
+    receiverMeterRef.current.reset();
     setIsDownloading(true);
     setReceiverProgress(0);
 
     await setupReceiverStorage(offer.name);
 
     addDevLog('Sending file_accept response to peer.', 'stream');
-    dc.send(JSON.stringify({ type: 'file_accept' }));
+    dc.send(buildFileAcceptPacket());
   };
 
   const rejectIncomingFile = () => {
     const dc = dataChannelRef.current;
     if (!dc || dc.readyState !== 'open' || !incomingFileOffer) return;
     addDevLog('Rejecting incoming file offer.', 'stream');
-    dc.send(JSON.stringify({ type: 'file_reject' }));
+    dc.send(buildFileRejectPacket());
     setIncomingFileOffer(null);
     resetTransferState();
   };
 
-  // ── DataChannel Router (relays chunk data and triggers UI states) ──
+  // ── DataChannel Router ──
   const handleDataChannelMessage = (e, dc) => {
-    if (e.data instanceof ArrayBuffer) {
-      handleReceiveChunk(e.data);
+    const parsed = parseDataChannelPayload(e.data);
+    if (parsed.kind === 'binary') {
+      handleReceiveChunk(parsed.bytes);
       return;
     }
 
-    try {
-      const msg = JSON.parse(e.data);
-      switch (msg.type) {
-        case 'file_offer':
-          addDevLog(`Received file offer from peer: ${msg.name} (${formatBytes(msg.size)})`, 'stream');
-          setIncomingFileOffer({ name: msg.name, size: msg.size });
-          break;
-        case 'file_accept':
-          addDevLog('Peer accepted file offer. Starting file stream...', 'stream');
-          setFileOfferPending(false);
-          setIsUploading(true);
-          startFileStreaming(dc);
-          break;
-        case 'file_reject':
-          addDevLog('Peer declined file offer.', 'stream');
-          setFileOfferPending(false);
-          setSelectedFile(null);
-          addNotification('File transfer request was declined by the receiver.', 'error');
-          break;
-        case 'file_complete':
-          addDevLog('Received file_complete signal from sender.', 'stream');
-          finalizeReceivedFile();
-          break;
-      }
-    } catch {
-      // Catch other JSON strings (e.g. Chat messages handled in parent)
+    if (parsed.kind !== 'message') return;
+    const msg = parsed.payload;
+
+    switch (parsed.type) {
+      case DC_MESSAGE_TYPES.FILE_OFFER:
+        addDevLog(`Received file offer from peer: ${msg.name} (${formatBytes(msg.size)})`, 'stream');
+        setIncomingFileOffer({ name: msg.name, size: msg.size });
+        break;
+      case DC_MESSAGE_TYPES.FILE_ACCEPT:
+        addDevLog('Peer accepted file offer. Starting file stream...', 'stream');
+        setFileOfferPending(false);
+        setIsUploading(true);
+        startFileStreaming(dc);
+        break;
+      case DC_MESSAGE_TYPES.FILE_REJECT:
+        addDevLog('Peer declined file offer.', 'stream');
+        setFileOfferPending(false);
+        setSelectedFile(null);
+        addNotification('File transfer request was declined by the receiver.', 'error');
+        break;
+      case DC_MESSAGE_TYPES.FILE_COMPLETE:
+        addDevLog('Received file_complete signal from sender.', 'stream');
+        finalizeReceivedFile();
+        break;
+      default:
+        break;
     }
   };
 
@@ -734,7 +687,7 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
     acceptIncomingFile,
     rejectIncomingFile,
     handleDataChannelMessage,
-    
+
     // Iroh states
     irohTicket,
     isIrohSharing,
@@ -748,13 +701,13 @@ export function useFileTransfer({ dataChannelRef, addDevLog, addNotification, cl
     irohTotalBytes,
     irohTargetFileName,
     irohTelemetry,
-    
+
     // Iroh triggers
     setIrohDownloadTicket: handleSetIrohDownloadTicket,
     pickTauriFile,
     startIrohShare,
     downloadFromIroh,
     resetIrohShare,
-    resetIrohDownload
+    resetIrohDownload,
   };
 }
