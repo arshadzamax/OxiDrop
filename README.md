@@ -11,6 +11,10 @@
 
 OxiDrop is an open-source **peer-to-peer file sharing system** built on WebRTC data channels. Devices pair through a lightweight signaling server, then stream files directly between browsers — no cloud storage, no file routing through intermediate servers.
 
+> 📖 **Comprehensive Product Review & Architecture Documentation:**  
+> For in-depth system design, multi-level Data Flow Diagrams (DFDs), Architectural Decision Records (ADRs), complete code reviews, and developer onboarding guides, see the [OxiDrop Product Review & System Design Document](file:///d:/proj/OxiDrop/OxiDrop_Product_Review_and_System_Design.md).
+
+
 ---
 
 ## 🏗️ Architecture & Protocol Flow
