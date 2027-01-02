@@ -343,14 +343,15 @@ export function useOxiDrop() {
     };
   }, [peerConnected, requestWakeLock, releaseWakeLock]);
 
-  // Listen to visibility and focus events to reconnect instantly on mobile browsers
+  // Listen to visibility and focus events to reconnect silently if the OS/browser suspended the socket
   useEffect(() => {
-    const handleVisibilityChange = (event) => {
+    const handleVisibilityChange = () => {
       if (document.visibilityState !== 'visible') return;
 
       const socketNeedsReconnect = !signalingRef.current?.isOpen();
-      if (event.type === 'visibilitychange' || socketNeedsReconnect) {
-        addDevLog('Tab became active. Verifying connection & Wake Lock...', 'signaling');
+      const webrtcNeedsRecovery = webrtcRef.current?.getPeerConnection()?.connectionState === 'failed';
+      if (socketNeedsReconnect || webrtcNeedsRecovery) {
+        addDevLog('Tab became active. Recovering signaling / WebRTC connection...', 'signaling');
       }
       if (peerConnected) {
         requestWakeLock();
